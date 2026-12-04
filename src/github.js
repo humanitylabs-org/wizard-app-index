@@ -49,10 +49,19 @@ export function parseRefs(text) {
   return { head: refs.HEAD ?? null, symref, refs };
 }
 
+// GitHub being busy or down (rate limit, server error, no answer) says nothing about the repo (#34):
+// callers keep what they had and try again later instead of treating it as a broken or missing repo.
+export const isTransientStatus = (status) => status === 403 || status === 408 || status === 429 || status >= 500;
+
 export async function resolveCommit(r, ref) {
-  const res = await fetch(`${r.url}.git/info/refs?service=git-upload-pack`, { headers: { "User-Agent": "git/2.45 " + UA } });
+  let res;
+  try {
+    res = await fetch(`${r.url}.git/info/refs?service=git-upload-pack`, { headers: { "User-Agent": "git/2.45 " + UA } });
+  } catch {
+    return { error: "GitHub did not answer", transient: true };
+  }
   if (res.status === 401 || res.status === 404) return { error: "repo not found or not public" };
-  if (!res.ok) return { error: `GitHub returned ${res.status}` };
+  if (!res.ok) return { error: `GitHub returned ${res.status}`, ...(isTransientStatus(res.status) ? { transient: true } : {}) };
   const { head, symref, refs } = parseRefs(await res.text());
   if (ref) {
     const sha = refs[`refs/heads/${ref}`] ?? refs[`refs/tags/${ref}`];
@@ -68,15 +77,27 @@ export function safePath(p) {
   return s;
 }
 
+// read(path) -> text, or null when the file is missing or too big. A read GitHub could not answer (429, 5xx, network)
+// also gives null, so the checker sees "missing", but it is listed in read.transient and not cached (#34).
 export function fileReader(r, sha) {
   const cache = new Map();
-  return async (path) => {
+  const read = async (path) => {
     const p = safePath(path);
     if (!p) return null;
     if (cache.has(p)) return cache.get(p);
-    const res = await fetch(`https://raw.githubusercontent.com/${r.owner}/${r.repo}/${sha}/${p.split("/").map(encodeURIComponent).join("/")}`, {
-      headers: { "User-Agent": UA },
-    });
+    let res;
+    try {
+      res = await fetch(`https://raw.githubusercontent.com/${r.owner}/${r.repo}/${sha}/${p.split("/").map(encodeURIComponent).join("/")}`, {
+        headers: { "User-Agent": UA },
+      });
+    } catch {
+      read.transient.push(`${p}: no answer`);
+      return null;
+    }
+    if (isTransientStatus(res.status)) {
+      read.transient.push(`${p}: ${res.status}`);
+      return null;
+    }
     let text = null;
     if (res.ok) {
       const len = Number(res.headers.get("content-length") || 0);
@@ -88,6 +109,8 @@ export function fileReader(r, sha) {
     cache.set(p, text);
     return text;
   };
+  read.transient = [];
+  return read;
 }
 
 // One page of a topic search. Returns {total, items:[{full_name, archived, private}], incomplete}.

@@ -183,3 +183,80 @@ test("movedTo reads where a renamed listing went; other failures say nothing", (
   assert.equal(movedTo(["repo not found or not public"]), null);
   assert.equal(movedTo(null), null);
 });
+
+// #34: GitHub answering 429/5xx/nothing during a re-check must not delist a published app.
+const WIZ = `---\nid: demo\nname: Demo\nsummary: A demo app.\ntype: app\nversion: 1.0.0\nruntime:\n  compose: runtipi/docker-compose.yml\n---\nDemo.\n`;
+function fakeGitHub(fault) {
+  const sha = "a".repeat(40);
+  return async (url, opts) => {
+    const u = String(url);
+    const f = fault(u);
+    if (f === "throw") throw new TypeError("fetch failed");
+    if (f) return new Response("busy", { status: f });
+    if (opts?.method === "HEAD") return new Response(null, { status: 200 });
+    if (u.endsWith("info/refs?service=git-upload-pack")) return new Response(`001e# service=git-upload-pack\n0000${sha} HEAD\0symref=HEAD:refs/heads/main\n${sha} refs/heads/main\n`);
+    if (u.endsWith("/wizard.md")) return new Response(WIZ);
+    return new Response("404: Not Found", { status: 404 });
+  };
+}
+
+test("indexRepo: a GitHub 429/5xx/no answer keeps the listing and queues a retry; a real 404 still delists (#34)", async () => {
+  const real = globalThis.fetch;
+  try {
+    for (const [name, fault, transient] of [
+      ["refs 429", (u) => u.includes("info/refs") && 429, true],
+      ["refs 503", (u) => u.includes("info/refs") && 503, true],
+      ["refs no answer", (u) => u.includes("info/refs") && "throw", true],
+      ["raw 429", (u) => u.includes("raw.githubusercontent") && 429, true],
+      ["raw no answer", (u) => u.includes("raw.githubusercontent") && "throw", true],
+      ["refs 404 (repo gone)", (u) => u.includes("info/refs") && 404, false],
+      ["no fault (wizard.md runtime file 404)", () => false, false],
+    ]) {
+      const { db, env, add } = await sqliteEnv();
+      add("o", "demo", "demo", 1000);
+      db.prepare("INSERT INTO checks (key, commit_sha, ok, failures, checked_at) VALUES ('github:o/demo', 'x', 1, '[]', 1000)").run();
+      globalThis.fetch = fakeGitHub(fault);
+      const rep = await indexRepo(env, parseRepo("o/demo"), { via: "crawl" });
+      const row = db.prepare("SELECT listed FROM apps WHERE key = 'github:o/demo'").get();
+      const fts = db.prepare("SELECT count(*) AS c FROM apps_fts").get().c;
+      const chk = db.prepare("SELECT ok FROM checks").get();
+      const q = db.prepare("SELECT reason, added_at FROM queue").all();
+      if (transient) {
+        assert.equal(rep.transient, true, name);
+        assert.equal(rep.still_listed, "x", name);
+        assert.equal(row.listed, 1, name);
+        assert.equal(fts, 1, name);
+        assert.equal(chk.ok, 1, `${name}: last passing check kept`);
+        assert.equal(q.length, 1, name);
+        assert.match(q[0].reason, /^transient:\d+$/, name);
+      } else {
+        assert.ok(!rep.transient, name);
+        assert.equal(row.listed, 0, name);
+        assert.equal(fts, 0, name);
+      }
+    }
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test("indexRepo: a repo never listed records GitHub's outage as its last check, with a retry (#34)", async () => {
+  const real = globalThis.fetch;
+  const { db, env } = await sqliteEnv();
+  globalThis.fetch = fakeGitHub((u) => u.includes("raw.githubusercontent") && 502);
+  try {
+    const rep = await indexRepo(env, parseRepo("o/new"), { via: "publish" });
+    assert.equal(rep.transient, true);
+    assert.equal(rep.still_listed, undefined);
+    assert.deepEqual(JSON.parse(db.prepare("SELECT failures FROM checks").get().failures), ["GitHub did not serve wizard.md: 502; will retry"]);
+    assert.equal(db.prepare("SELECT count(*) AS c FROM queue").get().c, 1);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test("pendingRetry backs off the same way for a GitHub outage, and stops after 7 days (#34)", async () => {
+  const { pendingRetry } = await import("../src/index.js");
+  assert.deepEqual(pendingRetry(undefined, 5000, "transient"), { reason: "transient:5000", at: 5600 });
+  assert.equal(pendingRetry(1, 1 + 8 * 86400, "transient"), null);
+});

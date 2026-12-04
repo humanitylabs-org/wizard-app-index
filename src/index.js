@@ -13,10 +13,11 @@ const RECHECK_AFTER = 7 * 24 * 3600; // re-verify listings weekly
 const PUBLISH_COOLDOWN = 60; // seconds; same repo+commit
 const IMAGE_PENDING_FOR = 7 * 24 * 3600; // keep re-checking a commit whose image has not landed yet
 // Re-check a commit waiting for its image: fast at first (CI runs minutes), backing off to 6 h, up to 7 days.
-export function pendingRetry(since, t) {
+// The same backoff re-checks a repo GitHub did not answer (kind "transient", #34).
+export function pendingRetry(since, t, kind = "image-pending") {
   const start = Number(since) || t;
   if (t - start > IMAGE_PENDING_FOR) return null;
-  return { reason: `image-pending:${start}`, at: t + Math.min(6 * 3600, Math.max(600, Math.floor((t - start) / 4))) };
+  return { reason: `${kind}:${start}`, at: t + Math.min(6 * 3600, Math.max(600, Math.floor((t - start) / 4))) };
 }
 // While a new commit's image is missing or a registry is down, the listed release stays (boxes keep
 // installing what they can pull). Only a listed commit whose own image is gone is delisted.
@@ -147,7 +148,21 @@ export const movedTo = (failures) => {
   return null;
 };
 
-export async function indexRepo(env, r, { via, ref, renamed, pendingSince } = {}) {
+// GitHub answered 429/5xx/nothing (#34): the check says nothing about the repo, so a listed app stays listed exactly as
+// it was (last passing check kept) and the repo is re-checked later with backoff. Only a never-listed repo records why.
+async function keepThroughOutage(env, r, sha, reasons, t, since) {
+  const prev = await env.DB.prepare("SELECT commit_sha, listed FROM apps WHERE key = ?").bind(r.key).first();
+  const retry = pendingRetry(since, t, "transient");
+  const out = [];
+  if (!prev?.listed) out.push(env.DB.prepare("INSERT OR REPLACE INTO checks (key, commit_sha, ok, failures, checked_at) VALUES (?, ?, 0, ?, ?)").bind(r.key, sha, JSON.stringify(reasons), t));
+  if (retry) out.push(env.DB.prepare("INSERT OR REPLACE INTO queue (key, full, reason, added_at) VALUES (?, ?, ?, ?)").bind(r.key, `${r.owner}/${r.repo}`, retry.reason, retry.at));
+  if (out.length) await env.DB.batch(out);
+  console.log("github transient", `${r.owner}/${r.repo}`, JSON.stringify(reasons), prev?.listed ? "kept listing" : "not listed");
+  return { repo: `${r.owner}/${r.repo}`, ...(sha ? { commit: sha } : {}), listed: false, transient: true, pending: Boolean(retry), failures: reasons,
+    ...(prev?.listed ? { still_listed: prev.commit_sha } : {}) };
+}
+
+export async function indexRepo(env, r, { via, ref, renamed, pendingSince, transientSince } = {}) {
   if (!renamed) {
     const to = await currentName(r);
     if (to) {
@@ -158,6 +173,7 @@ export async function indexRepo(env, r, { via, ref, renamed, pendingSince } = {}
   }
   const c = await resolveCommit(r, ref);
   const t = now();
+  if (c.transient) return keepThroughOutage(env, r, null, [`${c.error}; will retry`], t, transientSince);
   if (c.error) {
     await env.DB.batch([
       env.DB.prepare("INSERT OR REPLACE INTO checks (key, commit_sha, ok, failures, checked_at) VALUES (?, NULL, 0, ?, ?)").bind(r.key, JSON.stringify([c.error]), t),
@@ -168,7 +184,10 @@ export async function indexRepo(env, r, { via, ref, renamed, pendingSince } = {}
     ]);
     return { repo: `${r.owner}/${r.repo}`, listed: false, failures: [c.error] };
   }
-  const res = await check(fileReader(r, c.sha));
+  const read = fileReader(r, c.sha);
+  const res = await check(read);
+  // Any file GitHub did not answer makes the whole result unsure (a 429 reads as "file missing"): keep, retry.
+  if (read.transient.length) return keepThroughOutage(env, r, c.sha, [`GitHub did not serve ${read.transient.join(", ")}; will retry`], t, transientSince);
   const ok = passed(res.results);
   const fails = failures(res.results);
   const stmts = [env.DB.prepare("INSERT OR REPLACE INTO checks (key, commit_sha, ok, failures, checked_at) VALUES (?, ?, ?, ?, ?)").bind(r.key, c.sha, ok ? 1 : 0, JSON.stringify(fails), t)];
@@ -356,6 +375,8 @@ async function publish(env, request) {
   }
   const report = await indexRepo(env, r, { via: "publish", ref });
   // 202: checks passed except the image, which is still being published; the index re-checks by itself.
+  // 503: GitHub did not answer; nothing changed in the listing and the index retries by itself (#34).
+  if (report.transient) return json(report, 503, { "retry-after": "600" });
   return json(report, report.listed ? 200 : report.pending && report.failures.every((f) => f.startsWith("images published")) ? 202 : 422);
 }
 
@@ -471,9 +492,10 @@ async function crawl(env) {
     if (!r) continue;
     const known = await env.DB.prepare("SELECT checked_at FROM checks WHERE key = ?").bind(r.key).first();
     const pending = /^image-pending:(\d+)$/.exec(item.reason || "");
-    if (item.reason !== "recheck" && !pending && known && t - known.checked_at < 3600) continue; // checked recently
+    const transient = /^transient:(\d+)$/.exec(item.reason || "");
+    if (item.reason !== "recheck" && !pending && !transient && known && t - known.checked_at < 3600) continue; // checked recently
     try {
-      const rep = await indexRepo(env, r, { via: "crawl", pendingSince: pending ? Number(pending[1]) : undefined });
+      const rep = await indexRepo(env, r, { via: "crawl", pendingSince: pending ? Number(pending[1]) : undefined, transientSince: transient ? Number(transient[1]) : undefined });
       if (rep.listed) listed++;
     } catch (e) {
       console.log("index failed", full, String(e));
