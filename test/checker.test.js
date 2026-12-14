@@ -227,10 +227,12 @@ def post_switch(saved, body):
 const GATE = "cloud switches are off until the owner turns them on (DECISIONS #118)";
 const SHAPE = "cloud switches declare sends and to";
 const MODELS = "model features are gated by a cloud switch or the owner's tap (DECISIONS #118)";
+const HOSTS = "calls to cloud AI hosts are declared and gated (DECISIONS #118)";
 
-async function cloudRules({ cloud = CLOUD, files = { "app/server.py": OFF }, models } = {}) {
+async function cloudRules({ cloud = CLOUD, files = { "app/server.py": OFF }, models, hosts } = {}) {
   const sw = { contract: "wizard.app-switches/1", path: "/api/switches", ...(cloud !== null ? { cloud } : {}) };
-  const extra = `switches: ${JSON.stringify(sw)}\n` + (models ? `requires: ${JSON.stringify({ models })}\n` : "");
+  const extra = `switches: ${JSON.stringify(sw)}\n` + (models ? `requires: ${JSON.stringify({ models })}\n` : "")
+    + (hosts !== undefined ? `cloud_hosts: ${JSON.stringify(hosts)}\n` : "");
   const all = { ...base, ...files, "wizard.md": base["wizard.md"].replace("provides: [diagnostics]\n", `provides: [diagnostics]\n${extra}`) };
   const read = memReader(all);
   read.sources = async (want) => Object.entries(all).filter(([p, t]) => t != null && want(p));
@@ -326,6 +328,25 @@ test("the Worker reads source files from the commit's tarball, skipping tests, v
   assert.equal(capped.length, 1);
   assert.equal(capped.truncated, true, "a capped scan says so");
   assert.equal(files.truncated, undefined, "a whole scan is not marked truncated");
+});
+
+test("a direct call to a cloud AI host is declared with what it sends and one gate", async () => {
+  const call = { "app/server.py": OFF, "app/summary.py": 'import x\nURL = "https://inference.tinfoil.sh/v1/chat/completions"\n' };
+  let r = await cloudRules({ files: call });
+  assert.equal(r[HOSTS][0], false);
+  assert.match(r[HOSTS][1], /app\/summary\.py:2 calls inference\.tinfoil\.sh/);
+  r = await cloudRules({ files: call, hosts: { "inference.tinfoil.sh": { sends: "a chat", owner_asks: true } } });
+  assert.ok(r[HOSTS][0], r[HOSTS][1]);
+  r = await cloudRules({ files: call, hosts: { "inference.tinfoil.sh": { sends: "a chat", switch: "readable-inbox" } } });
+  assert.ok(r[HOSTS][0], r[HOSTS][1]);
+  for (const bad of [{}, { "inference.tinfoil.sh": { owner_asks: true } }, { "inference.tinfoil.sh": { sends: "x" } },
+    { "inference.tinfoil.sh": { sends: "x", switch: "nope" } }, { "inference.tinfoil.sh": { sends: "x", owner_asks: "yes" } },
+    { "inference.tinfoil.sh": { sends: "x", owner_asks: true, owner_route: true } }, { "inference.tinfoil.sh": { sends: "a\nb", owner_route: true } }]) {
+    assert.equal((await cloudRules({ files: call, hosts: bad }))[HOSTS][0], false, JSON.stringify(bad));
+  }
+  const quiet = { "app/server.py": OFF, "app/x.py": 'URL = "https://docs.tinfoil.sh/x"  # api.openai.com.evil.example\n',
+    "tests/test_x.py": 'URL = "https://api.anthropic.com/v1/messages"\n' };
+  assert.ok(!(HOSTS in (await cloudRules({ files: quiet }))));
 });
 
 test("a scan cut short by the file cap fails the cloud rule instead of passing on part of the repo", async () => {
