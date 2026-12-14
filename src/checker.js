@@ -225,11 +225,11 @@ export function cloudShapeProblems(cloud) {
   }
   return out;
 }
+const line = (text, i) => text.slice(0, i).split("\n").length;
 // files: [[path, text]]. Where source turns a cloud switch on by itself: a default of true, or a literal write of true
 // (switches files, adoption, migration). The owner-flip handler writes the posted value, never a literal true.
 export function cloudWriteProblems(files, ids) {
   const out = new Set();
-  const line = (text, i) => text.slice(0, i).split("\n").length;
   for (const sid of ids) {
     const lit = `['"]${esc(sid)}['"]`;
     const names = new Set();
@@ -268,6 +268,45 @@ export function modelGateProblems(d) {
 }
 
 // read(path) -> Promise<string|null>; returns [{rule, ok, detail}], plus the parsed data.
+// Direct calls to a cloud AI host (DECISIONS #118, wizard-os#1617): an app that talks to a model provider's API itself,
+// not through a `requires.models` feature, declares each host it calls in `cloud_hosts` with what it sends and its gate.
+export const CLOUD_AI_HOSTS = ["api.anthropic.com", "api.openai.com", "inference.tinfoil.sh", "generativelanguage.googleapis.com",
+  "aiplatform.googleapis.com", "openrouter.ai", "api.mistral.ai", "api.groq.com", "api.together.xyz",
+  "api.deepseek.com", "api.x.ai", "api.cohere.com", "api.cohere.ai", "api.perplexity.ai",
+  "api.fireworks.ai", "api.replicate.com", "api.elevenlabs.io", "api.deepgram.com", "api.assemblyai.com"];
+const CLOUD_HOST_RE = new RegExp(String.raw`(?<![\w.-])(${CLOUD_AI_HOSTS.map(esc).join("|")})(?![\w-]|\.[\w-])`, "g");
+const CLOUD_GATES = ["switch", "owner_asks", "owner_route"];
+export function cloudHostShapeProblems(d) {
+  const hosts = d.cloud_hosts;
+  if (!isMap(hosts) || !Object.keys(hosts).length) return ["cloud_hosts must map each host to {sends, and one of switch, owner_asks, owner_route}"];
+  const cloud = cloudSwitches(d);
+  const ids = new Set(isMap(cloud) ? Object.keys(cloud) : []);
+  const out = [];
+  for (const [host, v] of Object.entries(hosts)) {
+    if (!isMap(v) || !Object.keys(v).every((k) => k === "sends" || CLOUD_GATES.includes(k))
+      || typeof v.sends !== "string" || !v.sends.trim() || v.sends.includes("\n")) {
+      out.push(`${host}: needs sends (one line) and one gate`);
+      continue;
+    }
+    const gates = CLOUD_GATES.filter((g) => g in v);
+    if (gates.length !== 1) out.push(`${host}: name exactly one gate (switch, owner_asks or owner_route)`);
+    else if (gates[0] === "switch" && !ids.has(v.switch)) out.push(`${host}: switch ${v.switch} is not in switches.cloud`);
+    else if (gates[0] !== "switch" && v[gates[0]] !== true) out.push(`${host}: ${gates[0]} must be true`);
+  }
+  return out;
+}
+// files: [[path, text]]. Each cloud AI host named in source outside tests that cloud_hosts does not declare.
+export function cloudHostProblems(files, d) {
+  const declared = isMap(d.cloud_hosts) ? d.cloud_hosts : {};
+  const out = new Set();
+  for (const [rel, text] of files) {
+    for (const m of text.matchAll(CLOUD_HOST_RE)) {
+      if (!Object.hasOwn(declared, m[1])) out.add(`${rel}:${line(text, m.index)} calls ${m[1]}`);
+    }
+  }
+  return [...out].sort();
+}
+
 // read.sources(filter) -> Promise<[[path, text]]|null> lists the repo's source files for the cloud-switch scan.
 export async function check(read) {
   const out = [];
@@ -403,6 +442,18 @@ export async function check(read) {
   const models = isMap(d.requires) ? d.requires.models : null;
   if (gate.length || (isMap(models) && Object.keys(models).length)) {
     rule("model features are gated by a cloud switch or the owner's tap (DECISIONS #118)", !gate.length, gate.join("; "));
+  }
+  {
+    let probs = "cloud_hosts" in d ? cloudHostShapeProblems(d) : [];
+    if (!probs.length && read.sources) { // every reader the index publishes with lists sources (src/github.js)
+      const src = await read.sources(cloudSource);
+      probs = !src ? ["could not read the repo's source files"]
+        : src.truncated ? [`more source than the index can scan (over ${src.length} files): can't show its cloud calls are declared`]
+        : cloudHostProblems(src, d);
+    }
+    if (probs.length || "cloud_hosts" in d) {
+      rule("calls to cloud AI hosts are declared and gated (DECISIONS #118)", !probs.length, probs.join("; ").slice(0, 300));
+    }
   }
   // Store logo: Runtipi's metadata/logo.jpg next to config.json, if the repo has one.
   let logo = null;
