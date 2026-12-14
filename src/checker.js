@@ -199,7 +199,76 @@ export async function packagingProblems(read, pkg, composeText) {
   return bad;
 }
 
+// Cloud switches (DECISIONS #118, wizard-os#1617): a switch whose feature sends personal data off the box is declared in
+// `switches.cloud`; it is off by default and only the owner's own flip turns it on. Source that writes it on (a
+// default, an adoption or a migration) fails, and so does a model feature no cloud switch or owner tap gates.
+const CLOUD_SKIP_DIRS = new Set([".git", "node_modules", "vendor", "_vendor", "tests", "test", "__tests__", "e2e", "qa", "docs",
+  "fixtures", "examples", ".github"]);
+const CLOUD_SUFFIX = /\.(py|js|mjs|cjs|ts|json|sh|go|rb|yml|yaml|toml)$/;
+const CLOUD_TEST_FILE = /(^test_.*\.py$|_test\.py$|\.(test|spec)\.[a-z]+$)/;
+const TRUE = String.raw`(?:True|true)\b`;
+const isMap = (x) => x != null && typeof x === "object" && !Array.isArray(x);
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Which repo files the cloud-write scan reads (same dirs, suffixes and test files as the Python checker).
+export function cloudSource(path) {
+  const parts = String(path).split("/");
+  const name = parts.pop();
+  return !parts.some((p) => CLOUD_SKIP_DIRS.has(p)) && CLOUD_SUFFIX.test(name) && !CLOUD_TEST_FILE.test(name);
+}
+export const cloudSwitches = (d) => (isMap(d.switches) ? d.switches.cloud : undefined);
+export function cloudShapeProblems(cloud) {
+  if (!isMap(cloud) || !Object.keys(cloud).length) return ["switches.cloud must map each switch id to {sends, to}"];
+  const out = [];
+  for (const [sid, v] of Object.entries(cloud)) {
+    if (!ID.test(sid)) out.push(`${sid}: not a switch id`);
+    else if (!(isMap(v) && Object.keys(v).every((k) => k === "sends" || k === "to") && ["sends", "to"].every((k) => typeof v[k] === "string" && v[k].trim()))) out.push(`${sid}: needs sends and to (one line each)`);
+  }
+  return out;
+}
+// files: [[path, text]]. Where source turns a cloud switch on by itself: a default of true, or a literal write of true
+// (switches files, adoption, migration). The owner-flip handler writes the posted value, never a literal true.
+export function cloudWriteProblems(files, ids) {
+  const out = new Set();
+  const line = (text, i) => text.slice(0, i).split("\n").length;
+  for (const sid of ids) {
+    const lit = `['"]${esc(sid)}['"]`;
+    const names = new Set();
+    const decl = new RegExp(String.raw`^\s*(?:export\s+)?(?:const\s+|let\s+|var\s+)?([A-Za-z_]\w*)\s*(?::\s*\w+\s*)?=\s*${lit}\s*;?\s*(?:#.*|//.*)?$`, "gm");
+    for (const [, text] of files) for (const m of text.matchAll(decl)) names.add(m[1]);
+    const key = `(?:${[lit, ...[...names].sort().map((n) => String.raw`\b${esc(n)}\b`)].join("|")})`;
+    const writes = [String.raw`${key}\s*:\s*${TRUE}`, String.raw`\[\s*${key}\s*\]\s*=\s*${TRUE}`, String.raw`\(\s*${key}\s*,\s*(?:on\s*=\s*)?${TRUE}`];
+    const idkey = new RegExp(String.raw`['"]?\bid['"]?\s*[:=]\s*${key}`, "g");
+    const defaultTrue = new RegExp(String.raw`['"]?\bdefault['"]?\s*[:=]\s*${TRUE}`);
+    for (const [rel, text] of files) {
+      for (const pat of writes) for (const m of text.matchAll(new RegExp(pat, "g"))) out.add(`${rel}:${line(text, m.index)} writes ${sid} on`);
+      for (const m of text.matchAll(idkey)) {
+        const mEnd = m.index + m[0].length;
+        const before = (c) => (m.index ? text.lastIndexOf(c, m.index - 1) : -1);
+        const start = Math.max(before("{"), before("("), m.index - 400);
+        let end = text.indexOf("}", mEnd);
+        end = Math.min(end >= 0 ? end : text.length, mEnd + 600);
+        const nxt = /['"]?\bid['"]?\s*[:=]/.exec(text.slice(mEnd, end));
+        if (defaultTrue.test(text.slice(start, nxt ? mEnd + nxt.index : end))) out.add(`${rel}:${line(text, m.index)} ${sid} defaults on`);
+      }
+    }
+  }
+  return [...out].sort();
+}
+export function modelGateProblems(d) {
+  const models = isMap(d.requires) ? d.requires.models : undefined;
+  if (!isMap(models)) return [];
+  const cloud = cloudSwitches(d);
+  const ids = new Set(isMap(cloud) ? Object.keys(cloud) : []);
+  const out = [];
+  for (const [name, f] of Object.entries(models)) {
+    if (isMap(f) && f.owner_asks === true) continue; // private_data narrows the providers; Tinfoil is still a cloud (#118)
+    if (!ids.has(isMap(f) ? f.switch : undefined)) out.push(`${name}: name its cloud switch (switch: <id in switches.cloud>) or owner_asks: true`);
+  }
+  return out;
+}
+
 // read(path) -> Promise<string|null>; returns [{rule, ok, detail}], plus the parsed data.
+// read.sources(filter) -> Promise<[[path, text]]|null> lists the repo's source files for the cloud-switch scan.
 export async function check(read) {
   const out = [];
   const rule = (name, ok, detail = "") => out.push({ rule: name, ok: Boolean(ok), detail: String(detail ?? "") });
@@ -317,6 +386,21 @@ export async function check(read) {
       const probs = await packagingProblems(read, String(rt.package), files.compose);
       rule(`packaging (${rt.package}) follows the rules`, probs.length === 0, probs.join("; "));
     }
+  }
+  const cloud = cloudSwitches(d);
+  if (cloud != null) {
+    let probs = cloudShapeProblems(cloud);
+    rule("cloud switches declare sends and to", !probs.length, probs.join("; "));
+    if (!probs.length) {
+      const src = read.sources ? await read.sources(cloudSource) : null;
+      probs = src ? cloudWriteProblems(src, Object.keys(cloud)) : ["could not read the repo's source files"];
+      rule("cloud switches are off until the owner turns them on (DECISIONS #118)", !probs.length, probs.join("; ").slice(0, 300));
+    }
+  }
+  const gate = modelGateProblems(d);
+  const models = isMap(d.requires) ? d.requires.models : null;
+  if (gate.length || (models && (typeof models !== "object" || Object.keys(models).length))) {
+    rule("model features are gated by a cloud switch or the owner's tap (DECISIONS #118)", !gate.length, gate.join("; "));
   }
   // Store logo: Runtipi's metadata/logo.jpg next to config.json, if the repo has one.
   let logo = null;

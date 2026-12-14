@@ -1,6 +1,7 @@
 // Reading public GitHub repos without an API token.
 // Commit resolution uses git's smart-HTTP ref advertisement and file reads use
-// raw.githubusercontent.com at the pinned commit, so neither touches the REST API rate limit.
+// raw.githubusercontent.com at the pinned commit (the cloud-switch scan takes one codeload tarball), so none of them
+// touches the REST API rate limit.
 // Only the crawler's topic search uses the REST API (optional GITHUB_TOKEN raises its limit).
 
 const UA = "wizard-app-index (+https://apps.aiwizards.com)";
@@ -110,7 +111,93 @@ export function fileReader(r, sha) {
     return text;
   };
   read.transient = [];
+  // The cloud-switch scan (DECISIONS #118) reads every source file: one tarball download from codeload (no REST API),
+  // streamed, keeping only files filter(path) wants, at most SOURCE_FILES of them, each at most 2 MB.
+  let sources;
+  read.sources = (filter) => (sources ??= (async () => {
+    let res;
+    try {
+      res = await fetch(`https://codeload.github.com/${r.owner}/${r.repo}/tar.gz/${sha}`, { headers: { "User-Agent": UA } });
+    } catch {
+      read.transient.push("source tarball: no answer");
+      return null;
+    }
+    if (isTransientStatus(res.status)) read.transient.push(`source tarball: ${res.status}`);
+    if (!res.ok || !res.body) return null;
+    try {
+      return await tarFiles(res.body.pipeThrough(new DecompressionStream("gzip")), filter);
+    } catch {
+      read.transient.push("source tarball: broken download");
+      return null;
+    }
+  })());
   return read;
+}
+
+export const SOURCE_FILES = 200;
+const SOURCE_BYTES = 2_000_000;
+const TAR_BYTES = 200_000_000;
+// Stream a tar archive; returns [[path, text]] sorted by path for regular files filter(path) wants, with the archive's
+// top directory (GitHub's owner-repo-sha/) stripped. Stops after maxFiles wanted files or TAR_BYTES read.
+export async function tarFiles(stream, filter, maxFiles = SOURCE_FILES) {
+  const reader = stream.getReader();
+  const dec = new TextDecoder();
+  const chunks = [];
+  let have = 0, total = 0;
+  const fill = async (n) => {
+    while (have < n) {
+      const { done, value } = await reader.read();
+      if (done || (total += value.length) > TAR_BYTES) return false;
+      chunks.push(value);
+      have += value.length;
+    }
+    return true;
+  };
+  const drop = (n, keep) => {
+    const out = keep ? new Uint8Array(n) : null;
+    for (let o = 0; o < n;) {
+      const c = chunks[0], k = Math.min(c.length, n - o);
+      out?.set(c.subarray(0, k), o);
+      o += k;
+      if (k === c.length) chunks.shift(); else chunks[0] = c.subarray(k);
+    }
+    have -= n;
+    return out;
+  };
+  const skip = async (n) => {
+    while (n > 0) {
+      if (!have && !(await fill(1))) return false;
+      const k = Math.min(n, have);
+      drop(k);
+      n -= k;
+    }
+    return true;
+  };
+  const out = [];
+  let longName = null;
+  while (out.length < maxFiles && (await fill(512))) {
+    const h = drop(512, true);
+    if (h.every((b) => b === 0)) break;
+    const str = (a, b) => dec.decode(h.subarray(a, b)).replace(/\0[\s\S]*$/, "");
+    const size = parseInt(str(124, 136).trim() || "0", 8) || 0;
+    const padded = Math.ceil(size / 512) * 512;
+    const type = String.fromCharCode(h[156]);
+    if (type === "x" || type === "L") {
+      if (padded > 1_000_000 || !(await fill(padded))) break;
+      const t = dec.decode(drop(padded, true).subarray(0, size));
+      longName = type === "L" ? t.replace(/\0[\s\S]*$/, "") : (/(?:^|\n)\d+ path=([^\n]*)\n/.exec(t)?.[1] ?? null);
+      continue;
+    }
+    const name = longName ?? (str(345, 500) ? `${str(345, 500)}/${str(0, 100)}` : str(0, 100));
+    longName = null;
+    const rel = name.split("/").slice(1).join("/");
+    if ((type === "0" || type === "\0") && rel && size <= SOURCE_BYTES && filter(rel)) {
+      if (!(await fill(padded))) break;
+      out.push([rel, dec.decode(drop(padded, true).subarray(0, size))]);
+    } else if (!(await skip(padded))) break;
+  }
+  reader.cancel().catch(() => {});
+  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 }
 
 // One page of a topic search. Returns {total, items:[{full_name, archived, private}], incomplete}.

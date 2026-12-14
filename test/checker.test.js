@@ -206,3 +206,122 @@ test("app id is the app's name (kebab-case, wizard- prefix, staging labels); leg
   for (const id of ["cinequeue", "usuals", "outline-streaming-demo", "wizard-connectors", "voice-outline"])
     assert.ok(!LEGACY_IDS.has(id), `${id} has a named successor; do not restore its exception`);
 });
+
+// Cloud switches (DECISIONS #118, wizard-os#1617), mirroring wizard-os tools/tests/test_cloud_switches.py.
+import { gzipSync } from "node:zlib";
+import { tarFiles } from "../src/github.js";
+import { cloudSource } from "../src/checker.js";
+
+const CLOUD = { "readable-inbox": { sends: "the text of every notification", to: "the AI provider the router picks" } };
+const OFF = `READABLE_SWITCH = "readable-inbox"
+SWITCHES = [
+    {"id": READABLE_SWITCH, "name": "Readable inbox",
+     "description": "Rewritten (in plain words).",
+     "default": False, "issues": ["humanitylabs-org/notifications#45"]},
+    {"id": "compact", "name": "Compact", "default": True},
+]
+
+def post_switch(saved, body):
+    saved[body["id"]] = bool(body["on"])
+`;
+const GATE = "cloud switches are off until the owner turns them on (DECISIONS #118)";
+const SHAPE = "cloud switches declare sends and to";
+const MODELS = "model features are gated by a cloud switch or the owner's tap (DECISIONS #118)";
+
+async function cloudRules({ cloud = CLOUD, files = { "app/server.py": OFF }, models } = {}) {
+  const sw = { contract: "wizard.app-switches/1", path: "/api/switches", ...(cloud !== null ? { cloud } : {}) };
+  const extra = `switches: ${JSON.stringify(sw)}\n` + (models ? `requires: ${JSON.stringify({ models })}\n` : "");
+  const all = { ...base, ...files, "wizard.md": base["wizard.md"].replace("provides: [diagnostics]\n", `provides: [diagnostics]\n${extra}`) };
+  const read = memReader(all);
+  read.sources = async (want) => Object.entries(all).filter(([p, t]) => t != null && want(p));
+  const r = await check(read);
+  return Object.fromEntries(r.results.map((x) => [x.rule, [x.ok, x.detail]]));
+}
+
+test("cloud switch off by default passes; no cloud switches adds no rule", async () => {
+  const r = await cloudRules();
+  assert.ok(r[SHAPE][0] && r[GATE][0], r[GATE][1]);
+  const none = await cloudRules({ cloud: null });
+  assert.ok(!(GATE in none) && !(SHAPE in none));
+  assert.ok(!(MODELS in r));
+});
+
+test("a cloud switch that defaults on fails (Python, JS, kwargs)", async () => {
+  const r = await cloudRules({ files: { "app/server.py": OFF.replace('"default": False', '"default": True') } });
+  assert.equal(r[GATE][0], false);
+  assert.match(r[GATE][1], /app\/server\.py:3 readable-inbox defaults on/);
+  const js = "export const SWITCHES = [{ id: 'readable-inbox', name: 'R', default: true, issues: [] }]\n";
+  assert.equal((await cloudRules({ files: { "server/switches.mjs": js } }))[GATE][0], false);
+  assert.equal((await cloudRules({ files: { "app/s.py": 'S = [Switch(id="readable-inbox", name="R", default=True)]\n' } }))[GATE][0], false);
+});
+
+test("adoption or migration code writing a cloud switch on fails, also through a constant", async () => {
+  const adopt = OFF + `
+def adopted_state_file(sw):
+    with open(sw, "w") as f:
+        json.dump({"readable-inbox": True, "_tried": {"readable-inbox": True}}, f)
+`;
+  const r = await cloudRules({ files: { "mcp/tools.py": adopt } });
+  assert.equal(r[GATE][0], false);
+  assert.match(r[GATE][1], /mcp\/tools\.py:14 writes readable-inbox on/);
+  for (const line of ["saved[READABLE_SWITCH] = True", "set_switch(READABLE_SWITCH, on=True)", "migrate({READABLE_SWITCH: True})", 'set_switch("readable-inbox", True)']) {
+    assert.equal((await cloudRules({ files: { "app/server.py": `${OFF}\n${line}\n` } }))[GATE][0], false, line);
+  }
+  assert.equal((await cloudRules({ files: { "app/server.py": OFF, "app/defaults/switches.json": '{"readable-inbox": true}' } }))[GATE][0], false);
+});
+
+test("tests may turn a cloud switch on", async () => {
+  const r = await cloudRules({ files: { "app/server.py": OFF, "tests/test_x.py": 'set_switch("readable-inbox", on=True)\n', "app/x.test.mjs": "flip('readable-inbox', true)\n" } });
+  assert.ok(r[GATE][0], r[GATE][1]);
+});
+
+test("cloud switches with a bad shape fail", async () => {
+  for (const cloud of [{}, [], "yes", { "readable-inbox": { sends: "x" } }, { "Bad Id": { sends: "x", to: "y" } }, { "readable-inbox": { sends: "x", to: "y", extra: 1 } }]) {
+    const r = await cloudRules({ cloud });
+    assert.equal(r[SHAPE][0], false, JSON.stringify(cloud));
+    assert.ok(!(GATE in r));
+  }
+});
+
+test("every model feature is gated by a cloud switch or owner_asks; private_data alone is not a gate", async () => {
+  const f = { label: "Rewrite", tier: "standard", tested_on: "claude-sonnet-5" };
+  assert.equal((await cloudRules({ models: { readable: f } }))[MODELS][0], false);
+  assert.equal((await cloudRules({ models: { readable: { ...f, switch: "other" } } }))[MODELS][0], false);
+  assert.equal((await cloudRules({ models: { readable: { ...f, switch: "readable-inbox" } } }))[MODELS][0], true);
+  assert.equal((await cloudRules({ cloud: null, models: { ask: { ...f, owner_asks: true } } }))[MODELS][0], true);
+  assert.equal((await cloudRules({ cloud: null, models: { ask: { ...f, private_data: true } } }))[MODELS][0], false);
+  assert.equal((await cloudRules({ cloud: null, models: { ask: { ...f, owner_asks: "yes" } } }))[MODELS][0], false);
+});
+
+test("the Worker reads source files from the commit's tarball, skipping tests, vendored and big files", async () => {
+  const enc = new TextEncoder();
+  const block = (name, body, type = "0") => {
+    const h = new Uint8Array(512);
+    h.set(enc.encode(name.slice(0, 100)), 0);
+    h.set(enc.encode(body.length.toString(8).padStart(11, "0")), 124);
+    h[156] = type.charCodeAt(0);
+    const data = new Uint8Array(Math.ceil(body.length / 512) * 512);
+    data.set(body);
+    return [h, data];
+  };
+  const longPath = `o-r-abc/${"deep/".repeat(25)}x.py`;
+  const pax = enc.encode(`${`path=${longPath}`.length + 5} path=${longPath}\n`);
+  const parts = [
+    ...block("o-r-abc/", new Uint8Array(0), "5"),
+    ...block("o-r-abc/app/server.py", enc.encode(OFF)),
+    ...block("o-r-abc/tests/test_x.py", enc.encode("x")),
+    ...block("o-r-abc/node_modules/a/index.js", enc.encode("x")),
+    ...block("o-r-abc/app/logo.png", enc.encode("x")),
+    ...block("o-r-abc/app/big.json", new Uint8Array(2_000_001)),
+    ...block("o-r-abc/PaxHeader", pax, "x"), ...block("o-r-abc/short", enc.encode("saved['readable-inbox'] = True\n")),
+    new Uint8Array(1024),
+  ];
+  const tar = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((o, p) => (tar.set(p, o), o + p.length), 0);
+  const stream = new Blob([gzipSync(tar)]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const files = await tarFiles(stream, cloudSource);
+  assert.deepEqual(files.map(([p]) => p), ["app/server.py", `${"deep/".repeat(25)}x.py`]);
+  assert.equal(files[0][1], OFF);
+  const capped = await tarFiles(new Blob([gzipSync(tar)]).stream().pipeThrough(new DecompressionStream("gzip")), cloudSource, 1);
+  assert.equal(capped.length, 1);
+});
