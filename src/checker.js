@@ -269,19 +269,25 @@ export function modelGateProblems(d) {
 
 // Tinfoil only through an attesting client (wizard-os#1623; DECISIONS #118: Tinfoil is private only through a client
 // that verifies its enclave). That is the Tinfoil app, Tinfoil's SDK, or the pinned tinfoil-proxy, none of which needs
-// a Tinfoil URL in app source. A plain HTTPS call to a Tinfoil host checks nothing, so source outside tests must not name
-// one. An app that itself provides `private-inference` (the Tinfoil app) is the attesting client and is not scanned.
-const TINFOIL_URL = /https?:\/\/((?:[a-z0-9-]+\.)*tinfoil\.sh)(?![a-z0-9.-])/gi;
+// a Tinfoil host name in app source. A plain HTTPS call to a Tinfoil host checks nothing, so source outside tests must
+// not name one, as a URL or as a bare host (a constant, an env default, a template), comments included. Not calls: the
+// help pages, a tinfoil-proxy `--host` argument (the proxy attests it) and an egress allowlist. An app that itself
+// provides `private-inference` (the Tinfoil app) is the attesting client and is not scanned.
+const TINFOIL_HOST = /(?<![a-z0-9.@-])((?:[a-z0-9-]+\.)*tinfoil\.sh)(?![a-z0-9-]|\.[a-z0-9])/gi;
 const TINFOIL_NOT_A_CALL = new Set(["tinfoil.sh", "www.tinfoil.sh", "docs.tinfoil.sh", "dash.tinfoil.sh"]); // web pages, help links
+const TINFOIL_ATTESTED_LINE = /--host\b|allowlist/i; // tinfoil-proxy's upstream, an egress allowlist
 export const TINFOIL_RULE = "Tinfoil only through the Tinfoil app or another attesting client (wizard-os#1623)";
 // files: [[path, text]] (cloudSource files).
 export function tinfoilDirectProblems(files, d) {
   if (Array.isArray(d.provides) && d.provides.includes("private-inference")) return [];
   const out = new Set();
   for (const [rel, text] of files) {
-    for (const m of text.matchAll(TINFOIL_URL)) {
+    for (const m of text.matchAll(TINFOIL_HOST)) {
       const host = m[1].toLowerCase();
-      if (!TINFOIL_NOT_A_CALL.has(host)) out.add(`${rel}:${text.slice(0, m.index).split("\n").length} calls ${host} directly`);
+      const start = text.lastIndexOf("\n", m.index - 1) + 1;
+      const end = text.indexOf("\n", m.index + m[0].length);
+      if (TINFOIL_NOT_A_CALL.has(host) || TINFOIL_ATTESTED_LINE.test(text.slice(start, end >= 0 ? end : text.length))) continue;
+      out.add(`${rel}:${text.slice(0, m.index).split("\n").length} names ${host}`);
     }
   }
   return [...out].sort();

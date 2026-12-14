@@ -342,10 +342,13 @@ test("a scan cut short by the file cap fails the cloud rule instead of passing o
 test("a direct Tinfoil call fails with file and line; SDK, app link, help links and tests pass", async () => {
   const direct = await cloudRules({ cloud: null, files: { "app/translation.py": "import json\nURL = 'https://inference.tinfoil.sh/v1/chat/completions'\n" } });
   assert.equal(direct[TINFOIL_RULE][0], false);
-  assert.match(direct[TINFOIL_RULE][1], /app\/translation\.py:2 calls inference\.tinfoil\.sh directly/);
+  assert.match(direct[TINFOIL_RULE][1], /app\/translation\.py:2 names inference\.tinfoil\.sh/);
+  const bare = await cloudRules({ cloud: null, files: { "server/a.mjs": "const HOSTS = new Set(['inference.tinfoil.sh'])\nfetch(`https://${h}/v1`)\n" } });
+  assert.match(bare[TINFOIL_RULE][1], /server\/a\.mjs:1 names inference\.tinfoil\.sh/);
   const fine = await cloudRules({ cloud: null, files: { "app/m.py": "from tinfoil import TinfoilAI\n", "app/link.py": "APP = 'http://wizard-tinfoil:18804'\n",
     "app/help.py": "HELP = 'https://dash.tinfoil.sh/?tab=api-keys https://docs.tinfoil.sh/sdk'\n", "tests/test_t.py": "U = 'https://inference.tinfoil.sh/v1'\n",
-    "app/look.py": "U = 'https://inference.tinfoil.sh.example.net/v1'\n" } });
+    "app/look.py": "U = 'https://inference.tinfoil.sh.example.net/v1'\n", "ops/run.py": "cmd = ['tinfoil-proxy', '--host', 'websearch.tinfoil.sh']\n",
+    "ops/compose.yml": "EGRESS_ALLOWLIST_HOSTS: api.openai.com inference.tinfoil.sh\n", "app/e.py": "if h.endswith('.tinfoil.sh'): pass\n" } });
   assert.ok(fine[TINFOIL_RULE][0], fine[TINFOIL_RULE][1]);
   assert.deepEqual(tinfoilDirectProblems([["app/relay.py", "E = 'https://inference.tinfoil.sh'"]], { provides: ["private-inference"] }), []);
 });
