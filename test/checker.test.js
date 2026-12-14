@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { check, passed, failures, composeRisks } from "../src/checker.js";
+import { check, passed, failures, composeRisks, TINFOIL_RULE, tinfoilDirectProblems } from "../src/checker.js";
 import { parseRepo, parseRefs, safePath } from "../src/github.js";
 
 const dirReader = (root) => async (p) => {
@@ -336,4 +336,16 @@ test("a scan cut short by the file cap fails the cloud rule instead of passing o
   const r = Object.fromEntries((await check(read)).results.map((x) => [x.rule, [x.ok, x.detail]]));
   assert.equal(r[GATE][0], false);
   assert.match(r[GATE][1], /more source than the index can scan/);
+});
+
+// wizard-os#1623: Tinfoil only through an attesting client (the Tinfoil app, Tinfoil's SDK or tinfoil-proxy).
+test("a direct Tinfoil call fails with file and line; SDK, app link, help links and tests pass", async () => {
+  const direct = await cloudRules({ cloud: null, files: { "app/translation.py": "import json\nURL = 'https://inference.tinfoil.sh/v1/chat/completions'\n" } });
+  assert.equal(direct[TINFOIL_RULE][0], false);
+  assert.match(direct[TINFOIL_RULE][1], /app\/translation\.py:2 calls inference\.tinfoil\.sh directly/);
+  const fine = await cloudRules({ cloud: null, files: { "app/m.py": "from tinfoil import TinfoilAI\n", "app/link.py": "APP = 'http://wizard-tinfoil:18804'\n",
+    "app/help.py": "HELP = 'https://dash.tinfoil.sh/?tab=api-keys https://docs.tinfoil.sh/sdk'\n", "tests/test_t.py": "U = 'https://inference.tinfoil.sh/v1'\n",
+    "app/look.py": "U = 'https://inference.tinfoil.sh.example.net/v1'\n" } });
+  assert.ok(fine[TINFOIL_RULE][0], fine[TINFOIL_RULE][1]);
+  assert.deepEqual(tinfoilDirectProblems([["app/relay.py", "E = 'https://inference.tinfoil.sh'"]], { provides: ["private-inference"] }), []);
 });

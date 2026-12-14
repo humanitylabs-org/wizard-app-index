@@ -267,6 +267,26 @@ export function modelGateProblems(d) {
   return out;
 }
 
+// Tinfoil only through an attesting client (wizard-os#1623; DECISIONS #118: Tinfoil is private only through a client
+// that verifies its enclave). That is the Tinfoil app, Tinfoil's SDK, or the pinned tinfoil-proxy, none of which needs
+// a Tinfoil URL in app source. A plain HTTPS call to a Tinfoil host checks nothing, so source outside tests must not name
+// one. An app that itself provides `private-inference` (the Tinfoil app) is the attesting client and is not scanned.
+const TINFOIL_URL = /https?:\/\/((?:[a-z0-9-]+\.)*tinfoil\.sh)(?![a-z0-9.-])/gi;
+const TINFOIL_NOT_A_CALL = new Set(["tinfoil.sh", "www.tinfoil.sh", "docs.tinfoil.sh", "dash.tinfoil.sh"]); // web pages, help links
+export const TINFOIL_RULE = "Tinfoil only through the Tinfoil app or another attesting client (wizard-os#1623)";
+// files: [[path, text]] (cloudSource files).
+export function tinfoilDirectProblems(files, d) {
+  if (Array.isArray(d.provides) && d.provides.includes("private-inference")) return [];
+  const out = new Set();
+  for (const [rel, text] of files) {
+    for (const m of text.matchAll(TINFOIL_URL)) {
+      const host = m[1].toLowerCase();
+      if (!TINFOIL_NOT_A_CALL.has(host)) out.add(`${rel}:${text.slice(0, m.index).split("\n").length} calls ${host} directly`);
+    }
+  }
+  return [...out].sort();
+}
+
 // read(path) -> Promise<string|null>; returns [{rule, ok, detail}], plus the parsed data.
 // read.sources(filter) -> Promise<[[path, text]]|null> lists the repo's source files for the cloud-switch scan.
 export async function check(read) {
@@ -398,6 +418,15 @@ export async function check(read) {
         : cloudWriteProblems(src, Object.keys(cloud));
       rule("cloud switches are off until the owner turns them on (DECISIONS #118)", !probs.length, probs.join("; ").slice(0, 300));
     }
+  }
+  // A reader with no source listing (a local fixture) skips the scan; the index's GitHub reader always has one.
+  if (read.sources) {
+    const provider = Array.isArray(d.provides) && d.provides.includes("private-inference");
+    const src = provider ? [] : await read.sources(cloudSource);
+    const probs = !src ? ["could not read the repo's source files"]
+      : src.truncated ? [`more source than the index can scan (over ${src.length} files): can't show it never calls Tinfoil directly`]
+      : tinfoilDirectProblems(src, d);
+    rule(TINFOIL_RULE, !probs.length, probs.length ? `${probs.join("; ").slice(0, 300)}: use the Tinfoil app, Tinfoil's SDK or the pinned tinfoil-proxy` : "");
   }
   const gate = modelGateProblems(d);
   const models = isMap(d.requires) ? d.requires.models : null;
