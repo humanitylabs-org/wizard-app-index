@@ -393,13 +393,15 @@ export async function check(read) {
     rule("cloud switches declare sends and to", !probs.length, probs.join("; "));
     if (!probs.length) {
       const src = read.sources ? await read.sources(cloudSource) : null;
-      probs = src ? cloudWriteProblems(src, Object.keys(cloud)) : ["could not read the repo's source files"];
+      probs = !src ? ["could not read the repo's source files"]
+        : src.truncated ? [`more source than the index can scan (over ${src.length} files): can't show the cloud switches stay off`]
+        : cloudWriteProblems(src, Object.keys(cloud));
       rule("cloud switches are off until the owner turns them on (DECISIONS #118)", !probs.length, probs.join("; ").slice(0, 300));
     }
   }
   const gate = modelGateProblems(d);
   const models = isMap(d.requires) ? d.requires.models : null;
-  if (gate.length || (models && (typeof models !== "object" || Object.keys(models).length))) {
+  if (gate.length || (isMap(models) && Object.keys(models).length)) {
     rule("model features are gated by a cloud switch or the owner's tap (DECISIONS #118)", !gate.length, gate.join("; "));
   }
   // Store logo: Runtipi's metadata/logo.jpg next to config.json, if the repo has one.

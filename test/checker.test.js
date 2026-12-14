@@ -324,4 +324,16 @@ test("the Worker reads source files from the commit's tarball, skipping tests, v
   assert.equal(files[0][1], OFF);
   const capped = await tarFiles(new Blob([gzipSync(tar)]).stream().pipeThrough(new DecompressionStream("gzip")), cloudSource, 1);
   assert.equal(capped.length, 1);
+  assert.equal(capped.truncated, true, "a capped scan says so");
+  assert.equal(files.truncated, undefined, "a whole scan is not marked truncated");
+});
+
+test("a scan cut short by the file cap fails the cloud rule instead of passing on part of the repo", async () => {
+  const sw = { contract: "wizard.app-switches/1", path: "/api/switches", cloud: CLOUD };
+  const all = { ...base, "app/server.py": OFF, "wizard.md": base["wizard.md"].replace("provides: [diagnostics]\n", `provides: [diagnostics]\nswitches: ${JSON.stringify(sw)}\n`) };
+  const read = memReader(all);
+  read.sources = async () => Object.assign([["app/server.py", OFF]], { truncated: true });
+  const r = Object.fromEntries((await check(read)).results.map((x) => [x.rule, [x.ok, x.detail]]));
+  assert.equal(r[GATE][0], false);
+  assert.match(r[GATE][1], /more source than the index can scan/);
 });

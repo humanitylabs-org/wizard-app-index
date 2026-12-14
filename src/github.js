@@ -134,20 +134,22 @@ export function fileReader(r, sha) {
   return read;
 }
 
-export const SOURCE_FILES = 200;
+export const SOURCE_FILES = 1000;
 const SOURCE_BYTES = 2_000_000;
 const TAR_BYTES = 200_000_000;
 // Stream a tar archive; returns [[path, text]] sorted by path for regular files filter(path) wants, with the archive's
-// top directory (GitHub's owner-repo-sha/) stripped. Stops after maxFiles wanted files or TAR_BYTES read.
+// top directory (GitHub's owner-repo-sha/) stripped. Stops after maxFiles wanted files or TAR_BYTES read; the list then
+// carries `truncated: true`, so the cloud rule fails instead of passing on part of the repo.
 export async function tarFiles(stream, filter, maxFiles = SOURCE_FILES) {
   const reader = stream.getReader();
   const dec = new TextDecoder();
   const chunks = [];
-  let have = 0, total = 0;
+  let have = 0, total = 0, over = false;
   const fill = async (n) => {
     while (have < n) {
       const { done, value } = await reader.read();
-      if (done || (total += value.length) > TAR_BYTES) return false;
+      if (done) return false;
+      if ((total += value.length) > TAR_BYTES) return !(over = true);
       chunks.push(value);
       have += value.length;
     }
@@ -197,7 +199,9 @@ export async function tarFiles(stream, filter, maxFiles = SOURCE_FILES) {
     } else if (!(await skip(padded))) break;
   }
   reader.cancel().catch(() => {});
-  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const sorted = out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  if (over || out.length >= maxFiles) sorted.truncated = true;
+  return sorted;
 }
 
 // One page of a topic search. Returns {total, items:[{full_name, archived, private}], incomplete}.
